@@ -47,7 +47,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 APP = "marvin-habitica-bridge"
-VERSION = "1.3"
+VERSION = "1.4"
 USER_AGENT = f"{APP}/{VERSION}"
 
 def _xdg(var, default):
@@ -264,6 +264,23 @@ def is_task(item):
 
 DIFFICULTY_TIERS = (0.1, 1, 1.5, 2)  # trivial, easy, medium, hard
 
+# Marvin's Size (T-shirt) strategy stores taskSize as 1-5: 1=XS, 2=S, 3=M,
+# 4=L, 5=XL. 0, false or missing = no size. XS and XL can be disabled in the
+# account, so any of 1-5 can appear. The encoding is fixed; the minute ranges
+# shown in the app are configurable per account and are not read here.
+# L and XL both land on hard: a size is a bucket, not a duration, and there is
+# nothing above hard.
+SIZE_TIER = {1: 0, 2: 1, 3: 2, 4: 3, 5: 3}
+
+
+def size_base(item):
+    """Base tier from Marvin's T-shirt size, or None when the task has none."""
+    try:
+        size = int(item.get("taskSize") or 0)
+    except (TypeError, ValueError):
+        return None
+    return SIZE_TIER.get(size)
+
 
 def attribute_hits(item):
     """Marvin attributes that make a task heavier than its length suggests.
@@ -289,14 +306,17 @@ def attribute_hits(item):
 def priority_for(item, cfg):
     """Habitica difficulty: 0.1 trivial, 1 easy, 1.5 medium, 2 hard.
 
-    The time estimate sets a base tier. Each attribute in attribute_hits()
-    then raises it one step, never past hard.
+    The time estimate sets a base tier; when there is none, Marvin's T-shirt
+    size does (XS trivial, S easy, M medium, L and XL hard). Each attribute
+    in attribute_hits() then raises it one step, never past hard.
     """
     if not cfg["difficulty_from_estimate"]:
         return 1
     minutes = (item.get("timeEstimate") or 0) / 60000  # Marvin stores milliseconds
     if minutes <= 0:
-        base = 1
+        base = size_base(item)
+        if base is None:
+            base = 1
     elif minutes < 5:
         base = 0
     elif minutes <= 30:
@@ -1091,7 +1111,7 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;margin-top:24px}
     <input type="number" id="opt_marvin_daily_budget" min="1" max="1000000">
     <span class="hint">Marvin's documented limit is 1,440 calls a day for the whole account. A warning is logged when this computer is on pace to pass 80% of this number. It never stops a sync.</span></label>
   <label class="check"><input type="checkbox" id="opt_difficulty_from_estimate"><span>Set Habitica difficulty from Marvin time estimates
-    <span class="hint">(under 5 min trivial, up to 30 easy, up to 90 medium, longer hard)</span></span></label>
+    <span class="hint">(under 5 min trivial, up to 30 easy, up to 90 medium, longer hard; tasks with no estimate use their T-shirt size &mdash; XS trivial, S easy, M medium, L and XL hard)</span></span></label>
   <label class="check"><input type="checkbox" id="opt_difficulty_from_attributes"><span>Raise difficulty one step for heavy task attributes
     <span class="hint">(frog, weighing on me, high focus, high energy &mdash; one step each, never past hard)</span></span></label>
   <label class="check"><input type="checkbox" id="opt_notify"><span>Desktop notification when a task is completed
