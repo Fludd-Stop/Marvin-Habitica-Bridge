@@ -15,6 +15,10 @@ Runs on desktops and on headless servers (no display, no desktop session).
 ## What it does
 
 - Creates a Habitica to-do for each Marvin task you are working on.
+- Sets the to-do's difficulty from Marvin's time estimate (or T-shirt size, when
+  there is no estimate) and task attributes.
+- Updates the difficulty of an open to-do when you re-estimate the task in
+  Marvin — only to-dos created after the option was first enabled.
 - Completes the Habitica to-do when the matching Marvin task is checked off.
 - Keeps a local record of what it has handled, so a re-run never duplicates.
 

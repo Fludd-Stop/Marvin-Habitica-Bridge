@@ -41,13 +41,13 @@ import tomllib
 import urllib.error
 import urllib.request
 import webbrowser
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 APP = "marvin-habitica-bridge"
-VERSION = "1.4"
+VERSION = "1.5"
 USER_AGENT = f"{APP}/{VERSION}"
 
 def _xdg(var, default):
@@ -65,6 +65,9 @@ HANDLED_PATH = STATE_DIR / "handled.json"
 STATUS_PATH = STATE_DIR / "last_sync.json"
 CALLS_PATH = STATE_DIR / "calls.json"
 LOCK_PATH = STATE_DIR / "sync.lock"
+# When difficulty_update was first enabled. Only Habitica to-dos created after
+# this moment are ever re-priced; older ones keep the difficulty they were born with.
+DIFFICULTY_SINCE_PATH = STATE_DIR / "difficulty_since.json"
 # Only the GUI creates these two; the timer/CLI sync path never touches them.
 GUI_STATE_PATH = STATE_DIR / "gui.json"
 GUI_LOG_PATH = STATE_DIR / "gui.log"
@@ -91,6 +94,10 @@ DEFAULTS = {
     # Raise the estimate-based difficulty one step for tasks Marvin marks as
     # dreaded (frog), weighing on you, high focus or high energy.
     "difficulty_from_attributes": True,
+    # When a Marvin task is re-estimated, update the difficulty of its open
+    # Habitica to-do too (both directions). Only to-dos created after this
+    # option was first enabled are touched; older ones keep their difficulty.
+    "difficulty_update": True,
     # Tasks already done in Marvin are still rewarded if finished within this window,
     # so a task checked off before the bridge ever saw it isn't lost.
     "catchup_hours": 24,
@@ -107,6 +114,7 @@ OPTION_SPECS = {
     "label": ("str", 100),
     "difficulty_from_estimate": ("bool",),
     "difficulty_from_attributes": ("bool",),
+    "difficulty_update": ("bool",),
     "notify": ("bool",),
     "catchup_hours": ("int", 0, 720),
     "done_lookback_days": ("int", 0, 14),
@@ -117,6 +125,7 @@ OPTION_LABELS = {
     "label": "Label filter",
     "difficulty_from_estimate": "Difficulty from time estimates",
     "difficulty_from_attributes": "Difficulty from task attributes",
+    "difficulty_update": "Update difficulty when a task is re-estimated",
     "notify": "Desktop notifications",
     "catchup_hours": "Catch-up window",
     "done_lookback_days": "Look-back days",
@@ -240,6 +249,11 @@ class Habitica:
             "priority": priority,
             "notes": "Synced from Amazing Marvin",
         })
+
+    def update_priority(self, alias, priority):
+        if self.dry_run:
+            return {}
+        return self._call("PUT", f"/tasks/{alias}", {"priority": priority})
 
     def complete(self, alias):
         if self.dry_run:
@@ -485,8 +499,43 @@ def save_handled(handled):
     write_json_atomic(HANDLED_PATH, handled)
 
 
+def load_difficulty_since():
+    """Epoch seconds when difficulty_update was first enabled, or None if never."""
+    try:
+        d = json.loads(DIFFICULTY_SINCE_PATH.read_text())
+    except (OSError, ValueError):
+        return None
+    v = d.get("since") if isinstance(d, dict) else None
+    return float(v) if isinstance(v, (int, float)) else None
+
+
+def ensure_difficulty_since():
+    """Return the cutoff, writing it the first time difficulty_update is on.
+    This is what keeps to-dos that already existed before the option from
+    being re-priced: they were created before the cutoff."""
+    since = load_difficulty_since()
+    if since is None:
+        since = time.time()
+        write_json_atomic(DIFFICULTY_SINCE_PATH, {"since": since})
+    return since
+
+
+def created_epoch(task):
+    """Habitica createdAt as epoch seconds, or None when unreadable."""
+    raw = task.get("createdAt")
+    if isinstance(raw, (int, float)):
+        return float(raw) / 1000 if raw > 1e11 else float(raw)
+    if isinstance(raw, str) and raw:
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")) \
+                .astimezone(timezone.utc).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
 def save_status(result):
-    keys = ("finished", "ok", "created", "completed", "error", "dry_run", "skipped", "marvin_calls")
+    keys = ("finished", "ok", "created", "completed", "updated", "error", "dry_run", "skipped", "marvin_calls")
     write_json_atomic(STATUS_PATH, {k: result.get(k) for k in keys})
 
 
@@ -672,7 +721,7 @@ def sync(cfg, dry_run=False, marvin=None):
         if not label_id:
             msg = f"Label {cfg['label']!r} not found in Marvin"
             log.error(msg)
-            return {"ok": False, "error": msg, "created": 0, "completed": 0}
+            return {"ok": False, "error": msg, "created": 0, "completed": 0, "updated": 0}
 
     def keep(item):
         return is_task(item) and (not label_id or label_id in (item.get("labelIds") or []))
@@ -696,7 +745,15 @@ def sync(cfg, dry_run=False, marvin=None):
     log.info("%sMarvin: %d tasks today. Habitica: %d open mirrored to-dos.",
              tag, len(items), len(open_todos))
 
-    created = completed = 0
+    created = completed = updated = 0
+    difficulty_since = None
+    if cfg.get("difficulty_update") and cfg.get("difficulty_from_estimate"):
+        difficulty_since = ensure_difficulty_since() if not dry_run else load_difficulty_since()
+        if difficulty_since is None and dry_run:
+            # dry run must not create state; pretend the option just turned on
+            log.info("%sDifficulty update: no cutoff recorded yet — the first real sync "
+                     "sets it and existing to-dos will be left alone.", tag)
+            difficulty_since = time.time()
 
     def reward(alias, title):
         nonlocal completed
@@ -732,6 +789,30 @@ def sync(cfg, dry_run=False, marvin=None):
             else:
                 handled.pop(alias, None)
 
+        # 1.5) Re-price open mirrored to-dos whose Marvin task was re-estimated.
+        # Both directions. Only to-dos created after difficulty_update was turned
+        # on are touched; older ones keep the difficulty they were created with.
+        if difficulty_since is not None:
+            for alias, t in open_todos.items():
+                it = by_alias.get(alias)
+                if it is None or it.get("done"):
+                    continue
+                born = created_epoch(t)
+                if born is None or born < difficulty_since:
+                    continue
+                want = priority_for(it, cfg)
+                have = t.get("priority")
+                try:
+                    same = have is not None and abs(float(have) - float(want)) < 1e-9
+                except (TypeError, ValueError):
+                    same = False
+                if same:
+                    continue
+                log.info("%supdating difficulty in Habitica: %s %s -> %s",
+                         tag, it.get("title", alias), have, want)
+                hab.update_priority(alias, want)
+                updated += 1
+
         # 2) Complete open mirrored to-dos whose Marvin task is now done.
         to_complete = [a for a in open_todos if a in by_alias and by_alias[a].get("done")]
 
@@ -751,8 +832,8 @@ def sync(cfg, dry_run=False, marvin=None):
         if not dry_run:
             save_handled(handled)
 
-    log.info("%sDone: %d created, %d completed", tag, created, completed)
-    return {"ok": True, "created": created, "completed": completed}
+    log.info("%sDone: %d created, %d completed, %d difficulty updates", tag, created, completed, updated)
+    return {"ok": True, "created": created, "completed": completed, "updated": updated}
 
 
 class LineCapture(logging.Handler):
@@ -781,7 +862,7 @@ def run_sync_locked(cfg, dry_run=False, sink=None):
         log.info(msg)
         if sink is not None:
             sink.append(msg)
-        return {"ok": True, "skipped": True, "created": 0, "completed": 0}
+        return {"ok": True, "skipped": True, "created": 0, "completed": 0, "updated": 0}
     lines = sink if sink is not None else []
     handler = LineCapture(lines)
     log.addHandler(handler)
@@ -791,10 +872,10 @@ def run_sync_locked(cfg, dry_run=False, sink=None):
             result = sync(cfg, dry_run, marvin=marvin)
         except ApiError as e:
             log.error("Sync failed: %s", e)
-            result = {"ok": False, "error": str(e), "created": 0, "completed": 0}
+            result = {"ok": False, "error": str(e), "created": 0, "completed": 0, "updated": 0}
         except Exception as e:  # keep the app/timer alive whatever happens
             log.error("Sync crashed: %r", e)
-            result = {"ok": False, "error": repr(e), "created": 0, "completed": 0}
+            result = {"ok": False, "error": repr(e), "created": 0, "completed": 0, "updated": 0}
         result["marvin_calls"] = marvin.calls
         if not dry_run:
             try:
@@ -1114,6 +1195,8 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;margin-top:24px}
     <span class="hint">(under 5 min trivial, up to 30 easy, up to 90 medium, longer hard; tasks with no estimate use their T-shirt size &mdash; XS trivial, S easy, M medium, L and XL hard)</span></span></label>
   <label class="check"><input type="checkbox" id="opt_difficulty_from_attributes"><span>Raise difficulty one step for heavy task attributes
     <span class="hint">(frog, weighing on me, high focus, high energy &mdash; one step each, never past hard)</span></span></label>
+  <label class="check"><input type="checkbox" id="opt_difficulty_update"><span>Update Habitica difficulty when a Marvin task is re-estimated
+    <span class="hint">(both directions; only to-dos created after this was turned on &mdash; older ones keep their difficulty)</span></span></label>
   <label class="check"><input type="checkbox" id="opt_notify"><span>Desktop notification when a task is completed
     <span class="hint">(needs a desktop session; skipped silently on headless hosts)</span></span></label>
 
@@ -1131,7 +1214,7 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;margin-top:24px}
 <script>
 const T = "__TOKEN__";
 const $ = id => document.getElementById(id);
-const OPTS = ["habitica_delay_seconds","label","catchup_hours","done_lookback_days","difficulty_from_estimate","difficulty_from_attributes","notify","marvin_daily_budget"];
+const OPTS = ["habitica_delay_seconds","label","catchup_hours","done_lookback_days","difficulty_from_estimate","difficulty_from_attributes","difficulty_update","notify","marvin_daily_budget"];
 let configured = false, running = false;
 
 async function api(path, method, body) {
@@ -1191,7 +1274,8 @@ async function poll() {
     const l = p.last || {};
     if (l.finished) {
       say($("lastSync"), "Last sync: " + ago(l.finished) + ". " +
-        (l.ok ? l.created + " created, " + l.completed + " completed." : "It failed: " + (l.error || "unknown error")),
+        (l.ok ? l.created + " created, " + l.completed + " completed" +
+          (l.updated ? ", " + l.updated + " difficulty updated." : ".") : "It failed: " + (l.error || "unknown error")),
         l.ok ? "" : "bad");
     } else { say($("lastSync"), "No sync has run yet."); }
     if (p.running) say($("syncMsg"), (p.dry_run ? "Preview running. " : "Sync running. ") + "It pauses between Habitica calls, so this can take a minute.");
@@ -1337,7 +1421,7 @@ class GuiApp:
                 result = {"ok": False, "error": repr(e)}
             with self.lock:
                 self.result = {k: result.get(k) for k in
-                               ("ok", "created", "completed", "error", "dry_run", "skipped")}
+                               ("ok", "created", "completed", "updated", "error", "dry_run", "skipped")}
                 self.running = False
 
         threading.Thread(target=work, daemon=True).start()
@@ -1637,8 +1721,10 @@ def cmd_status(_args):
         if last.get("ok"):
             calls = last.get("marvin_calls")
             extra = f", {calls} Marvin calls" if calls is not None else ""
+            upd = last.get("updated") or 0
             out.append(f"Outcome:       OK, {last.get('created', 0)} created, "
-                       f"{last.get('completed', 0)} completed{extra}")
+                       f"{last.get('completed', 0)} completed"
+                       + (f", {upd} difficulty updated" if upd else "") + extra)
         else:
             failed = True
             out.append(f"Outcome:       FAILED: {last.get('error') or 'unknown error'}")
